@@ -1,0 +1,9 @@
+{
+  "id": "alldian",
+  "name": "Alldian",
+  "version": "0.1.0",
+  "minAppVersion": "1.7.2",
+  "description": "不依赖任何 CLI 的 AI 助手：连接任意 OpenAI 兼容服务（DeepSeek / Kimi / GLM / 通义 / Groq / OpenRouter / Ollama 等），支持侧边栏对话、@ 引用笔记、提示词模板、Agent 读写笔记库与 Inline Edit。",
+  "author": "heather.wang",
+  "isDesktopOnly": true
+}
