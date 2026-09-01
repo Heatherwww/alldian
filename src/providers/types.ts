@@ -1,17 +1,48 @@
 /**
  * Alldian 数据模型：Provider 配置、聊天消息、工具调用与流式增量。
+ * 同时放置 ApiError / isAbortError（纯运行时、不依赖 obsidian），
+ * 便于 CLI 后端脱离 Obsidian 环境单测。
  */
 
-/** 一个 OpenAI 兼容服务商配置 */
+/** 带 HTTP 状态码的 API 错误，message 统一为中文提示（CLI 后端复用，status 可空） */
+export class ApiError extends Error {
+	constructor(message: string, public readonly status?: number) {
+		super(message);
+		this.name = "ApiError";
+	}
+}
+
+export function isAbortError(e: unknown): boolean {
+	return (e as Error)?.name === "AbortError";
+}
+
+/** 后端类型：OpenAI 兼容 HTTP 接口 / 本机 Codex CLI */
+export type ProviderType = "openai" | "codex-cli";
+
+export const PROVIDER_TYPE_LABELS: Record<ProviderType, string> = {
+	openai: "OpenAI 兼容接口",
+	"codex-cli": "Codex CLI",
+};
+
+/** 一个服务商配置（OpenAI 兼容服务 或 本机 CLI 后端） */
 export interface ProviderConfig {
 	id: string;
 	/** 显示名称，如 "DeepSeek" */
 	name: string;
-	/** OpenAI 兼容接口根地址，如 https://api.deepseek.com/v1 */
+	/** 后端类型；旧数据无此字段，由 main.ts 迁移补 "openai" */
+	type: ProviderType;
+	/** 【openai】OpenAI 兼容接口根地址，如 https://api.deepseek.com/v1 */
 	baseUrl: string;
+	/** 【openai】API Key */
 	apiKey: string;
-	/** 模型名，如 deepseek-chat */
+	/** 模型名：openai 必填，如 deepseek-chat；CLI 可选，留空用 CLI 默认模型 */
 	model: string;
+	/** 设置页「拉取列表」缓存的可用模型 id（持久化，供聊天头部下拉使用） */
+	knownModels?: string[];
+	/** 【CLI】可执行文件路径，留空自动探测 */
+	cliPath?: string;
+	/** 【CLI】追加给 CLI 的额外参数（空格分隔），留空不加 */
+	extraArgs?: string;
 }
 
 /** 聊天角色（与 OpenAI 对齐） */

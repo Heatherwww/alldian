@@ -1,7 +1,9 @@
 /**
  * Alldian 插件入口：注册聊天视图、ribbon 图标、命令（含 Inline Edit 热键）、设置页。
+ * 持有一个 Events 总线：persistData 时广播 "alldian:settings-changed"，
+ * ChatView 听后刷新工具条（provider/model 下拉 + YOLO 开关），保持与设置页同步。
  */
-import { Editor, Notice, Plugin, WorkspaceLeaf } from "obsidian";
+import { Editor, Events, Notice, Plugin, WorkspaceLeaf } from "obsidian";
 import { AlldianSettingTab, AlldianSettings, DEFAULT_SETTINGS } from "./settings";
 import { SessionStore } from "./sessions/store";
 import { ChatView, VIEW_TYPE_ALLDIAN_CHAT } from "./ui/ChatView";
@@ -11,6 +13,8 @@ import { ProviderConfig } from "./providers/types";
 export default class AlldianPlugin extends Plugin {
 	settings: AlldianSettings = Object.assign({}, DEFAULT_SETTINGS);
 	sessionStore: SessionStore = new SessionStore(this);
+	/** 设置/数据变更事件总线（persistData 时触发 alldian:settings-changed） */
+	events: Events = new Events();
 
 	async onload(): Promise<void> {
 		// 加载持久化数据（设置 + 会话历史），data.json 不存在时拿到 null
@@ -18,7 +22,17 @@ export default class AlldianPlugin extends Plugin {
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, data?.settings);
 		// 避免与 DEFAULT_SETTINGS 共享数组引用
 		this.settings.providers = [...(this.settings.providers ?? [])];
+		// 迁移：早期版本的 provider 没有 type 字段，一律视为 openai
+		let migrated = false;
+		for (const p of this.settings.providers) {
+			if (!p.type) {
+				p.type = "openai";
+				migrated = true;
+			}
+		}
 		this.sessionStore.loadFromData(data);
+		// 注意必须在 loadFromData 之后 persist，否则会用空会话列表覆盖 data.json
+		if (migrated) await this.persistData();
 
 		// 侧边栏聊天视图
 		this.registerView(VIEW_TYPE_ALLDIAN_CHAT, (leaf) => new ChatView(leaf, this));
@@ -57,6 +71,35 @@ export default class AlldianPlugin extends Plugin {
 			},
 		});
 
+		// 选中提问：把选区作为引用块填入聊天输入框（默认热键 Ctrl/Cmd+Shift+L，可改）
+		this.addCommand({
+			id: "send-selection-to-chat",
+			name: "将选中内容发送到聊天",
+			hotkeys: [{ modifiers: ["Mod", "Shift"], key: "l" }],
+			editorCallback: (editor: Editor) => {
+				const selection = editor.getSelection();
+				if (!selection) {
+					new Notice("请先选中要提问的内容");
+					return;
+				}
+				void this.sendSelectionToChat(selection);
+			},
+		});
+
+		// 编辑器右键菜单入口（仅在有选区时出现）
+		this.registerEvent(
+			this.app.workspace.on("editor-menu", (menu, editor) => {
+				const selection = editor.getSelection();
+				if (!selection) return;
+				menu.addItem((item) =>
+					item
+						.setTitle("Alldian：将选中内容发送到聊天")
+						.setIcon("bot")
+						.onClick(() => void this.sendSelectionToChat(selection))
+				);
+			})
+		);
+
 		this.addSettingTab(new AlldianSettingTab(this.app, this));
 	}
 
@@ -79,12 +122,22 @@ export default class AlldianPlugin extends Plugin {
 		if (leaf) workspace.revealLeaf(leaf);
 	}
 
-	/** 设置与会话统一落盘到 data.json */
+	/** 选中提问：打开/聚焦聊天侧边栏，把选区以引用块预填进输入框 */
+	async sendSelectionToChat(selection: string): Promise<void> {
+		await this.activateChatView();
+		const view = this.app.workspace.getLeavesOfType(VIEW_TYPE_ALLDIAN_CHAT)[0]?.view;
+		if (view instanceof ChatView) {
+			view.prefillQuote(selection);
+		}
+	}
+
+	/** 设置与会话统一落盘到 data.json，并广播变更事件（ChatView 工具条同步） */
 	async persistData(): Promise<void> {
 		await this.saveData({
 			settings: this.settings,
 			sessions: this.sessionStore.sessions,
 			activeSessionId: this.sessionStore.activeId,
 		});
+		this.events.trigger("alldian:settings-changed");
 	}
 }

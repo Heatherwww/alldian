@@ -6,11 +6,11 @@
 import { App, Component, MarkdownRenderer } from "obsidian";
 import { ChatMessage, ToolCall } from "../providers/types";
 
-/** 工具调用摘要：优先展示 path / query 参数 */
+/** 工具调用摘要：优先展示 path / query / command 参数 */
 export function summarizeCall(call: { name: string; arguments: string }): string {
 	try {
 		const a = JSON.parse(call.arguments || "{}");
-		const key = a.path ?? a.query ?? "";
+		const key = a.path ?? a.query ?? a.command ?? "";
 		return key ? ` · ${String(key).slice(0, 60)}` : "";
 	} catch {
 		return "";

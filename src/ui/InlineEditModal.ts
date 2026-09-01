@@ -1,56 +1,13 @@
 /**
  * Inline Edit：对编辑器选区发起改写。
- * 流程：输入指令 → 流式生成 → 简单行级 diff 对照视图 → 接受（替换选区）/ 取消。
+ * 流程：输入指令 → 流式生成 → 词级 diff 对照视图 → 接受（替换选区）/ 取消。
+ * provider 为 CLI 类型时用 CLI 的非交互模式做一次性纯文本生成（禁工具），不流式。
  */
-import { App, Editor, EditorPosition, Modal, Notice } from "obsidian";
+import { App, Editor, EditorPosition, FileSystemAdapter, Modal, Notice } from "obsidian";
 import type AlldianPlugin from "../main";
 import { ApiError, streamChatCompletion } from "../providers/openaiCompat";
-
-interface DiffLine {
-	type: "same" | "add" | "del";
-	text: string;
-}
-
-/**
- * 简单行级 diff：对行序列做 LCS。
- * 行数乘积过大（超长选区）时退化为「整段删除 + 整段新增」展示。
- */
-export function computeLineDiff(oldText: string, newText: string): DiffLine[] {
-	const a = oldText.split("\n");
-	const b = newText.split("\n");
-	if (a.length * b.length > 250_000) {
-		return [
-			...a.map((t) => ({ type: "del" as const, text: t })),
-			...b.map((t) => ({ type: "add" as const, text: t })),
-		];
-	}
-	// dp[i][j] = a[i..] 与 b[j..] 的最长公共子序列长度
-	const dp: number[][] = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
-	for (let i = a.length - 1; i >= 0; i--) {
-		for (let j = b.length - 1; j >= 0; j--) {
-			dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
-		}
-	}
-	const out: DiffLine[] = [];
-	let i = 0;
-	let j = 0;
-	while (i < a.length && j < b.length) {
-		if (a[i] === b[j]) {
-			out.push({ type: "same", text: a[i] });
-			i++;
-			j++;
-		} else if (dp[i + 1][j] >= dp[i][j + 1]) {
-			out.push({ type: "del", text: a[i] });
-			i++;
-		} else {
-			out.push({ type: "add", text: b[j] });
-			j++;
-		}
-	}
-	while (i < a.length) out.push({ type: "del", text: a[i++] });
-	while (j < b.length) out.push({ type: "add", text: b[j++] });
-	return out;
-}
+import { generateTextOnce } from "../backends/backend";
+import { computeWordDiff } from "../agent/wordDiff";
 
 export class InlineEditModal extends Modal {
 	private instructionEl!: HTMLTextAreaElement;
@@ -105,16 +62,14 @@ export class InlineEditModal extends Modal {
 		this.instructionEl.focus();
 	}
 
-	/** 渲染行级 diff 对照视图 */
+	/** 渲染词级 diff 对照视图：删除红色删除线、新增绿色高亮，同一段内行内展示 */
 	private renderDiff(): void {
 		this.diffEl.empty();
-		for (const l of computeLineDiff(this.original, this.generated)) {
-			const row = this.diffEl.createDiv({ cls: `alldian-diff-line alldian-diff-${l.type}` });
-			row.createSpan({
-				text: l.type === "add" ? "+ " : l.type === "del" ? "- " : "  ",
-				cls: "alldian-diff-sign",
+		for (const t of computeWordDiff(this.original, this.generated)) {
+			this.diffEl.createSpan({
+				text: t.text,
+				cls: t.type === "same" ? undefined : `alldian-diff-${t.type}-inline`,
 			});
-			row.createSpan({ text: l.text || " " });
 		}
 	}
 
@@ -134,7 +89,8 @@ export class InlineEditModal extends Modal {
 			return;
 		}
 		const provider = this.plugin.getActiveProvider();
-		if (!provider || !provider.baseUrl || !provider.apiKey || !provider.model) {
+		const providerType = provider?.type ?? "openai";
+		if (!provider || (providerType === "openai" && (!provider.baseUrl || !provider.apiKey || !provider.model))) {
 			new Notice("请先在设置中完成服务商配置（baseURL / API Key / 模型）");
 			return;
 		}
@@ -152,20 +108,31 @@ export class InlineEditModal extends Modal {
 			`【指令】\n${instruction}\n\n【原文】\n${this.original}`;
 
 		try {
-			await streamChatCompletion({
-				provider,
-				messages: [{ role: "user", content: prompt }],
-				temperature: this.plugin.settings.temperature,
-				maxTokens: this.plugin.settings.maxTokens,
-				signal: this.abort.signal,
-				onChunk: (c) => {
-					if (c.textDelta) {
-						this.generated += c.textDelta;
-						this.renderDiffThrottled();
-					}
-				},
-			});
-			this.statusEl.setText("生成完成：绿色为新增行，红色为删除行。可接受、修改指令后重新生成，或取消。");
+			if (providerType === "openai") {
+				await streamChatCompletion({
+					provider,
+					messages: [{ role: "user", content: prompt }],
+					temperature: this.plugin.settings.temperature,
+					maxTokens: this.plugin.settings.maxTokens,
+					signal: this.abort.signal,
+					onChunk: (c) => {
+						if (c.textDelta) {
+							this.generated += c.textDelta;
+							this.renderDiffThrottled();
+						}
+					},
+				});
+			} else {
+				// CLI 后端：非交互一次性生成（禁工具），完成后整体进 diff 视图
+				const adapter = this.app.vault.adapter;
+				const vaultRoot = adapter instanceof FileSystemAdapter ? adapter.getBasePath() : "";
+				if (!vaultRoot) {
+					new Notice("CLI 后端需要文件系统形式的本地 vault");
+					return;
+				}
+				this.generated = await generateTextOnce(provider, prompt, vaultRoot, this.abort.signal);
+			}
+			this.statusEl.setText("生成完成：绿色为新增内容，红色删除线为删除内容。可接受、修改指令后重新生成，或取消。");
 		} catch (e) {
 			if (this.abort.signal.aborted) {
 				this.statusEl.setText("已停止。");
@@ -186,9 +153,13 @@ export class InlineEditModal extends Modal {
 		}
 	}
 
-	/** 接受：用生成文本替换原选区 */
+	/** 接受：用生成文本替换原选区（替换前校验选区内容未变，防止覆盖用户后来的编辑） */
 	private accept(): void {
 		if (!this.generated.trim()) return;
+		if (this.editor.getRange(this.from, this.to) !== this.original) {
+			new Notice("选区内容已变化，为避免误覆盖请重新选中后再生成");
+			return;
+		}
 		this.editor.replaceRange(this.generated.trimEnd(), this.from, this.to);
 		this.close();
 	}

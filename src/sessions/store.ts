@@ -10,6 +10,10 @@ export interface ChatSession {
 	messages: ChatMessage[];
 	createdAt: number;
 	updatedAt: number;
+	/** CLI 后端的会话续聊 id：provider.id → CLI 侧 session/thread id */
+	cliSessions?: Record<string, string>;
+	/** 会话级指令（/instruction 设置）：发送时拼进 system prompt / 提示词 */
+	instruction?: string;
 }
 
 export class SessionStore {
@@ -18,9 +22,19 @@ export class SessionStore {
 
 	constructor(private plugin: AlldianPlugin) {}
 
-	/** 从插件 data 中恢复；保证至少存在一个会话 */
+	/** 从插件 data 中恢复；保证至少存在一个会话。对损坏数据容错：过滤无效会话、修补缺失字段 */
 	loadFromData(data: any): void {
-		this.sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+		this.sessions = (Array.isArray(data?.sessions) ? data.sessions : [])
+			.filter((s: any) => s && typeof s.id === "string" && s.id.length > 0)
+			.map((s: any) => ({
+				id: s.id,
+				title: typeof s.title === "string" && s.title ? s.title : "新会话",
+				messages: Array.isArray(s.messages) ? s.messages : [],
+				createdAt: typeof s.createdAt === "number" ? s.createdAt : Date.now(),
+				updatedAt: typeof s.updatedAt === "number" ? s.updatedAt : Date.now(),
+				cliSessions: s.cliSessions && typeof s.cliSessions === "object" ? s.cliSessions : undefined,
+				instruction: typeof s.instruction === "string" && s.instruction ? s.instruction : undefined,
+			}));
 		this.activeId = typeof data?.activeSessionId === "string" ? data.activeSessionId : "";
 		if (!this.sessions.find((s) => s.id === this.activeId)) {
 			this.activeId = this.sessions[0]?.id ?? "";

@@ -23,21 +23,43 @@
 	gap: 4px;
 	overflow-x: auto;
 	flex: 1;
+	min-width: 0;
+	padding: 2px 0;
+}
+
+/* 横向滚动条做细，避免标签栏显得臃肿 */
+.alldian-tabs::-webkit-scrollbar {
+	height: 4px;
 }
 
 .alldian-tab {
-	max-width: 120px;
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-	padding: 2px 10px;
+	display: inline-flex;
+	align-items: center;
+	flex: none;
+	min-width: 0;
+	padding: 3px 10px;
 	border-radius: 6px;
 	border: none;
 	background: var(--background-secondary);
 	color: var(--text-muted);
 	font-size: 12px;
+	line-height: 1.5;
 	cursor: pointer;
 	box-shadow: none;
+}
+
+.alldian-tab:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+/* 标题超出省略号；完整标题靠按钮的 title tooltip 展示 */
+.alldian-tab-title {
+	display: inline-block;
+	max-width: 140px;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .alldian-tab.is-active {
@@ -49,6 +71,132 @@
 	flex: none;
 	padding: 2px 8px;
 	box-shadow: none;
+}
+
+/* ---------- 顶部工具条（provider / model / YOLO） ---------- */
+.alldian-toolbar {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.alldian-select {
+	height: 26px;
+	font-size: 12px;
+	padding: 0 4px;
+	border-radius: 6px;
+	min-width: 0;
+}
+
+.alldian-provider-select {
+	max-width: 130px;
+}
+
+.alldian-model-select {
+	max-width: 170px;
+}
+
+.alldian-yolo {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	margin-left: auto;
+	cursor: pointer;
+	user-select: none;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.alldian-yolo-icon {
+	display: none;
+	align-items: center;
+}
+
+.alldian-yolo-icon svg {
+	width: 14px;
+	height: 14px;
+}
+
+/* YOLO 开启：醒目警告色 + 闪电图标 */
+.alldian-yolo.is-on {
+	color: var(--text-error);
+	font-weight: 600;
+}
+
+.alldian-yolo.is-on .alldian-yolo-icon {
+	display: inline-flex;
+	color: var(--text-error);
+}
+
+/* Plan Mode 开关（仅 claude-cli 显示）：开启时主题色高亮 */
+.alldian-plan {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	cursor: pointer;
+	user-select: none;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+.alldian-plan-icon {
+	display: none;
+	align-items: center;
+}
+
+.alldian-plan-icon svg {
+	width: 14px;
+	height: 14px;
+}
+
+.alldian-plan.is-on {
+	color: var(--interactive-accent);
+	font-weight: 600;
+}
+
+.alldian-plan.is-on .alldian-plan-icon {
+	display: inline-flex;
+	color: var(--interactive-accent);
+}
+
+/* Plan Mode 计划卡片 */
+.alldian-plan-card {
+	align-self: stretch;
+	max-width: 100%;
+	border: 1px solid var(--interactive-accent);
+	border-radius: 8px;
+	padding: 8px 10px;
+	font-size: 13px;
+}
+
+.alldian-plan-title {
+	font-weight: 600;
+	color: var(--interactive-accent);
+	margin-bottom: 6px;
+}
+
+.alldian-plan-body {
+	max-height: 300px;
+	overflow-y: auto;
+}
+
+.alldian-plan-btns {
+	display: flex;
+	gap: 8px;
+	margin-top: 8px;
+	align-items: center;
+}
+
+.alldian-plan-state {
+	font-size: 12px;
+	color: var(--text-muted);
+}
+
+/* 会话指令 chip：与附件 chip 区分配色 */
+.alldian-chip-instruction {
+	background: var(--interactive-accent);
+	color: var(--text-on-accent);
 }
 
 /* ---------- 消息流 ---------- */
@@ -298,27 +446,23 @@
 	border-radius: 6px;
 	font-family: var(--font-monospace);
 	font-size: 12px;
-}
-
-.alldian-diff-line {
-	display: flex;
-	padding: 1px 8px;
+	padding: 6px 8px;
 	white-space: pre-wrap;
-	word-break: break-all;
+	word-break: break-word;
+	line-height: 1.7;
 }
 
-.alldian-diff-sign {
-	width: 18px;
-	flex: none;
-	color: var(--text-faint);
-}
-
-.alldian-diff-add {
-	background: rgba(0, 180, 0, 0.12);
-}
-
-.alldian-diff-del {
+/* 词级 diff：删除红色删除线、新增绿色高亮 */
+.alldian-diff-del-inline {
+	color: var(--text-error);
+	text-decoration: line-through;
 	background: rgba(220, 0, 0, 0.12);
+	border-radius: 2px;
+}
+
+.alldian-diff-add-inline {
+	background: rgba(0, 180, 0, 0.18);
+	border-radius: 2px;
 }
 
 /* ---------- 设置页 ---------- */
@@ -335,4 +479,73 @@
 
 .alldian-settings-wide {
 	width: 100%;
+}
+
+.alldian-settings-note {
+	margin-top: -6px;
+}
+
+/* 模型行：文本框 + 拉取按钮 + 下拉保持紧凑一行，不下沉换行 */
+.alldian-model-setting .setting-item-control {
+	flex-wrap: nowrap;
+	flex-shrink: 1;
+	min-width: 0;
+}
+
+.alldian-model-setting .setting-item-control input[type="text"] {
+	width: 130px;
+	min-width: 60px;
+}
+
+.alldian-model-setting .setting-item-control button {
+	flex: none;
+	white-space: nowrap;
+}
+
+.alldian-model-setting .setting-item-control select {
+	max-width: 220px;
+	min-width: 0;
+}
+
+/* ---------- 外部文件 chip ---------- */
+.alldian-chip-external {
+	background: var(--background-modifier-hover);
+	border: 1px dashed var(--background-modifier-border);
+	color: var(--text-normal);
+}
+
+/* ---------- CLI 历史会话弹窗 ---------- */
+.alldian-history-list {
+	max-height: 400px;
+	overflow-y: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.alldian-history-item {
+	display: flex;
+	gap: 10px;
+	padding: 6px 8px;
+	border-radius: 6px;
+	cursor: pointer;
+	align-items: baseline;
+}
+
+.alldian-history-item:hover {
+	background: var(--background-modifier-hover);
+}
+
+.alldian-history-time {
+	flex-shrink: 0;
+	font-size: 12px;
+	color: var(--text-faint);
+	font-variant-numeric: tabular-nums;
+}
+
+.alldian-history-preview {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--text-normal);
 }
