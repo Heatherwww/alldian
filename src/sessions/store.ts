@@ -6,6 +6,8 @@ import { ChatMessage } from "../providers/types";
 
 export interface ChatSession {
 	id: string;
+	/** 稳定编号（创建时分配，标签页显示 #N），不受增删影响 */
+	seq: number;
 	title: string;
 	messages: ChatMessage[];
 	createdAt: number;
@@ -19,6 +21,8 @@ export interface ChatSession {
 export class SessionStore {
 	sessions: ChatSession[] = [];
 	activeId = "";
+	/** 会话编号计数器（持久化，单调递增不复用） */
+	nextSeq = 1;
 
 	constructor(private plugin: AlldianPlugin) {}
 
@@ -28,6 +32,7 @@ export class SessionStore {
 			.filter((s: any) => s && typeof s.id === "string" && s.id.length > 0)
 			.map((s: any) => ({
 				id: s.id,
+				seq: typeof s.seq === "number" && s.seq > 0 ? s.seq : 0,
 				title: typeof s.title === "string" && s.title ? s.title : "新会话",
 				messages: Array.isArray(s.messages) ? s.messages : [],
 				createdAt: typeof s.createdAt === "number" ? s.createdAt : Date.now(),
@@ -35,6 +40,11 @@ export class SessionStore {
 				cliSessions: s.cliSessions && typeof s.cliSessions === "object" ? s.cliSessions : undefined,
 				instruction: typeof s.instruction === "string" && s.instruction ? s.instruction : undefined,
 			}));
+		// 旧数据没有 seq：按创建时间顺序补上
+		const needSeq = this.sessions.filter((s) => s.seq === 0).sort((a, b) => a.createdAt - b.createdAt);
+		const maxSeq = Math.max(0, ...this.sessions.map((s) => s.seq));
+		needSeq.forEach((s, i) => (s.seq = maxSeq + i + 1));
+		this.nextSeq = typeof data?.nextSessionSeq === "number" && data.nextSessionSeq > 0 ? data.nextSessionSeq : Math.max(0, ...this.sessions.map((s) => s.seq)) + 1;
 		this.activeId = typeof data?.activeSessionId === "string" ? data.activeSessionId : "";
 		if (!this.sessions.find((s) => s.id === this.activeId)) {
 			this.activeId = this.sessions[0]?.id ?? "";
@@ -54,6 +64,7 @@ export class SessionStore {
 	createSession(save = true): ChatSession {
 		const s: ChatSession = {
 			id: `s-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+			seq: this.nextSeq++,
 			title: "新会话",
 			messages: [],
 			createdAt: Date.now(),

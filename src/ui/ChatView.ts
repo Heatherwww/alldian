@@ -214,6 +214,8 @@ export class ChatView extends ItemView {
 
 		// 选区跟踪：轮询编辑器选区，鼠标一选中就捕获成 chip（点击聊天框选区消失也不丢）
 		if (this.plugin.settings.attachSelection) this.startSelectionWatch();
+		// 打开聊天时立即抓一次（先选中再开聊天面板的路径）
+		window.setTimeout(() => this.captureSelectionNow(), 300);
 	}
 
 	async onClose(): Promise<void> {
@@ -227,30 +229,46 @@ export class ChatView extends ItemView {
 
 	// ---------- 选区跟踪（选中即问） ----------
 
-	/** 开始轮询编辑器选区（Claudian 同款思路：持续跟踪，而不是发送时才读——那时选区早被点击清掉了） */
+	/** 开始跟踪编辑器选区。三条捕获路径互补，确保鼠标选中后无论多快点聊天框都不丢：
+	 *  1. 400ms 轮询当前 active editor；
+	 *  2. active-leaf-change 事件（点击侧边栏/聊天框的瞬间，抢在焦点状态变化前抓一次）；
+	 *  3. 聊天输入框 focus 事件（点击输入框时兜底，扫所有编辑器叶子找当前选区）。 */
 	private startSelectionWatch(): void {
 		if (this.selectionTimer !== null) return;
-		this.selectionTimer = window.setInterval(() => this.pollSelection(), 600);
+		this.selectionTimer = window.setInterval(() => this.pollSelection(), 400);
 		this.register(() => {
 			if (this.selectionTimer !== null) {
 				window.clearInterval(this.selectionTimer);
 				this.selectionTimer = null;
 			}
 		});
+		this.registerEvent(
+			this.app.workspace.on("active-leaf-change", () => this.captureSelectionNow())
+		);
+		this.inputEl.addEventListener("focus", () => this.captureSelectionNow());
+	}
+
+	/** 立即扫描所有 markdown 编辑器，捕获非空选区（找到即更新 chip；没有则不动现有 chip） */
+	private captureSelectionNow(): void {
+		if (!this.plugin.settings.attachSelection) return;
+		for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+			const ed = (leaf.view as any)?.editor;
+			if (ed?.somethingSelected?.()) {
+				const text: string = ed.getSelection();
+				if (text && text.trim()) {
+					const source = (leaf.view as any)?.file?.basename ?? "";
+					if (this.pendingSelection?.text !== text) {
+						this.pendingSelection = { text, source };
+						this.renderChips();
+					}
+					return;
+				}
+			}
+		}
 	}
 
 	private pollSelection(): void {
-		if (!this.plugin.settings.attachSelection) return;
-		const active = this.app.workspace.activeEditor;
-		const ed = active?.editor;
-		if (!ed || !ed.somethingSelected || !ed.somethingSelected()) return;
-		const text = ed.getSelection();
-		if (!text || !text.trim()) return;
-		const source = active?.file?.basename ?? "";
-		// 同一个选区不重复刷新
-		if (this.pendingSelection && this.pendingSelection.text === text) return;
-		this.pendingSelection = { text, source };
-		this.renderChips();
+		this.captureSelectionNow();
 	}
 
 	/** 当前会话的进行中的运行（没有则为 undefined） */
@@ -395,7 +413,8 @@ export class ChatView extends ItemView {
 				cls: "alldian-tab" + (s.id === store.activeId ? " is-active" : "") + (generating ? " is-generating" : ""),
 				title: s.title + (generating ? "（生成中…）" : ""), // 原生 tooltip：hover 显示完整标题
 			});
-			tab.createSpan({ text: s.title, cls: "alldian-tab-title" });
+			// 标签只显示编号（完整标题在 tooltip 里），节省标签栏空间
+			tab.createSpan({ text: `#${s.seq}`, cls: "alldian-tab-title" });
 			tab.onclick = () => this.switchSession(s.id);
 		}
 	}
@@ -408,8 +427,26 @@ export class ChatView extends ItemView {
 		this.refreshSendButton();
 	}
 
+	/** 同时打开的会话数上限 */
+	private static readonly MAX_SESSIONS = 5;
+
+	/** 超过上限时从最旧的开始关（跳过正在生成的） */
+	private enforceSessionCap(): void {
+		const store = this.plugin.sessionStore;
+		let closed = 0;
+		while (store.sessions.length > ChatView.MAX_SESSIONS) {
+			// 数组前面是新会话，从尾部（最旧）找一个没在生成的
+			const victim = [...store.sessions].reverse().find((s) => !this.runs.has(s.id));
+			if (!victim) break; // 全在生成中就不删
+			store.deleteSession(victim.id);
+			closed++;
+		}
+		if (closed > 0) new Notice(`最多同时打开 ${ChatView.MAX_SESSIONS} 个会话，已自动关闭最旧的 ${closed} 个`);
+	}
+
 	private newSession(): void {
 		this.plugin.sessionStore.createSession();
+		this.enforceSessionCap();
 		this.renderTabs();
 		this.renderAllMessages();
 		this.refreshSendButton();
@@ -1098,6 +1135,7 @@ export class ChatView extends ItemView {
 			s.title = item.preview.replace(/\s+/g, " ").trim().slice(0, 18) || "恢复的会话";
 			s.cliSessions = { [provider.id]: item.id };
 			void this.plugin.sessionStore.save();
+			this.enforceSessionCap();
 			this.renderTabs();
 			this.renderAllMessages();
 			this.refreshSendButton();

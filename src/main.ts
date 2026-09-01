@@ -137,6 +137,7 @@ export default class AlldianPlugin extends Plugin {
 			settings: this.settings,
 			sessions: this.sessionStore.sessions,
 			activeSessionId: this.sessionStore.activeId,
+			nextSessionSeq: this.sessionStore.nextSeq,
 		});
 		this.events.trigger("alldian:settings-changed");
 	}
