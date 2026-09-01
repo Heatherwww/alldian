@@ -64,6 +64,27 @@ interface TriggerInfo {
 	start: number;
 }
 
+/** 一个会话的进行中的生成运行（会话级隔离，支持并行会话：各自独立生成互不阻塞） */
+interface SessionRun {
+	/** 所属会话 id */
+	sessionId: string;
+	controller: AbortController;
+	startedAt: number;
+	/** 「正在生成…」指示器元素（首个增量到达时移除） */
+	thinking: HTMLElement | null;
+	/** 思考耗时刷新定时器 */
+	thinkingTimer: number | null;
+	/** 流式气泡（仅在该会话为当前会话时挂在 DOM 上） */
+	bubbleWrap: HTMLElement | null;
+	bubbleEl: HTMLElement | null;
+	streamingText: string;
+	renderTimer: number | null;
+	/** 流式 Markdown 渲染的递增计数：异步渲染落地前比对，过期结果丢弃 */
+	renderGen: number;
+	/** 工具调用 id → 卡片状态元素 */
+	toolStatusEls: Map<string, HTMLElement>;
+}
+
 export class ChatView extends ItemView {
 	private tabsEl!: HTMLElement;
 	private providerSelect!: HTMLSelectElement;
@@ -86,18 +107,12 @@ export class ChatView extends ItemView {
 	private pendingFiles: TFile[] = [];
 	/** 待发送的外部文件（vault 之外的绝对路径） */
 	private pendingExternal: string[] = [];
-	/** 进行中的请求 */
-	private abortController: AbortController | null = null;
-
-	/** 当前流式气泡的状态 */
-	private streamingWrap: HTMLElement | null = null;
-	private streamingEl: HTMLElement | null = null;
-	private streamingText = "";
-	private renderTimer: number | null = null;
-	/** 流式 Markdown 渲染的递增计数：异步渲染落地前比对，过期结果丢弃 */
-	private renderGen = 0;
-	/** 工具调用 id → 卡片状态元素 */
-	private toolStatusEls = new Map<string, HTMLElement>();
+	/** 捕获到的编辑器选区（鼠标选中即出现 chip；点击聊天框后选区消失也不受影响） */
+	private pendingSelection: { text: string; source: string } | null = null;
+	/** 选区轮询定时器 */
+	private selectionTimer: number | null = null;
+	/** 各会话进行中的生成运行：sessionId → 运行状态（并行会话的核心） */
+	private runs = new Map<string, SessionRun>();
 
 	constructor(leaf: WorkspaceLeaf, private plugin: AlldianPlugin) {
 		super(leaf);
@@ -193,12 +208,61 @@ export class ChatView extends ItemView {
 				this.refreshToolbar();
 				this.refreshYoloStyle();
 				this.refreshModeToggles();
+				if (this.plugin.settings.attachSelection) this.startSelectionWatch();
 			})
 		);
+
+		// 选区跟踪：轮询编辑器选区，鼠标一选中就捕获成 chip（点击聊天框选区消失也不丢）
+		if (this.plugin.settings.attachSelection) this.startSelectionWatch();
 	}
 
 	async onClose(): Promise<void> {
-		this.abortController?.abort();
+		// 关掉视图时中止所有会话的进行中生成
+		for (const run of this.runs.values()) run.controller.abort();
+		if (this.selectionTimer !== null) {
+			window.clearInterval(this.selectionTimer);
+			this.selectionTimer = null;
+		}
+	}
+
+	// ---------- 选区跟踪（选中即问） ----------
+
+	/** 开始轮询编辑器选区（Claudian 同款思路：持续跟踪，而不是发送时才读——那时选区早被点击清掉了） */
+	private startSelectionWatch(): void {
+		if (this.selectionTimer !== null) return;
+		this.selectionTimer = window.setInterval(() => this.pollSelection(), 600);
+		this.register(() => {
+			if (this.selectionTimer !== null) {
+				window.clearInterval(this.selectionTimer);
+				this.selectionTimer = null;
+			}
+		});
+	}
+
+	private pollSelection(): void {
+		if (!this.plugin.settings.attachSelection) return;
+		const active = this.app.workspace.activeEditor;
+		const ed = active?.editor;
+		if (!ed || !ed.somethingSelected || !ed.somethingSelected()) return;
+		const text = ed.getSelection();
+		if (!text || !text.trim()) return;
+		const source = active?.file?.basename ?? "";
+		// 同一个选区不重复刷新
+		if (this.pendingSelection && this.pendingSelection.text === text) return;
+		this.pendingSelection = { text, source };
+		this.renderChips();
+	}
+
+	/** 当前会话的进行中的运行（没有则为 undefined） */
+	private activeRun(): SessionRun | undefined {
+		return this.runs.get(this.plugin.sessionStore.activeId);
+	}
+
+	/** 发送按钮状态跟随当前会话：当前会话在跑显示「停止」，否则显示「发送」（别的会话在跑不影响） */
+	private refreshSendButton(): void {
+		const running = !!this.activeRun();
+		this.sendBtn.textContent = running ? "停止" : "发送";
+		this.sendBtn.toggleClass("is-stop", running);
 	}
 
 	// ---------- 顶部工具条（provider / model / YOLO） ----------
@@ -213,7 +277,7 @@ export class ChatView extends ItemView {
 	private refreshToolbar(): void {
 		const settings = this.plugin.settings;
 		const active = this.plugin.getActiveProvider();
-		const busy = this.abortController !== null;
+		const busy = this.runs.size > 0;
 
 		this.providerSelect.empty();
 		if (settings.providers.length === 0) {
@@ -241,7 +305,7 @@ export class ChatView extends ItemView {
 			this.modelSelect.disabled = true;
 			return;
 		}
-		this.modelSelect.disabled = this.abortController !== null;
+		this.modelSelect.disabled = this.runs.size > 0;
 		const isCli = (provider.type ?? "openai") !== "openai";
 		let known = provider.knownModels ?? [];
 		// CLI 后端没缓存过模型列表时自动发现一次（codex 配置与历史使用记录），不让用户盲填
@@ -326,44 +390,40 @@ export class ChatView extends ItemView {
 		this.tabsEl.empty();
 		const store = this.plugin.sessionStore;
 		for (const s of store.sessions) {
+			const generating = this.runs.has(s.id);
 			const tab = this.tabsEl.createEl("button", {
-				cls: "alldian-tab" + (s.id === store.activeId ? " is-active" : ""),
-				title: s.title, // 原生 tooltip：hover 显示完整标题
+				cls: "alldian-tab" + (s.id === store.activeId ? " is-active" : "") + (generating ? " is-generating" : ""),
+				title: s.title + (generating ? "（生成中…）" : ""), // 原生 tooltip：hover 显示完整标题
 			});
 			tab.createSpan({ text: s.title, cls: "alldian-tab-title" });
 			tab.onclick = () => this.switchSession(s.id);
 		}
 	}
 
+	// 会话切换/新建/删除都不阻塞其他会话的生成——运行状态按会话隔离（runs Map）
 	private switchSession(id: string): void {
-		if (this.abortController) {
-			new Notice("正在生成回复，请先停止或等待完成");
-			return;
-		}
 		this.plugin.sessionStore.setActive(id);
 		this.renderTabs();
 		this.renderAllMessages();
+		this.refreshSendButton();
 	}
 
 	private newSession(): void {
-		if (this.abortController) {
-			new Notice("正在生成回复，请先停止或等待完成");
-			return;
-		}
 		this.plugin.sessionStore.createSession();
 		this.renderTabs();
 		this.renderAllMessages();
+		this.refreshSendButton();
 		this.inputEl.focus();
 	}
 
 	private deleteActiveSession(): void {
-		if (this.abortController) {
-			new Notice("正在生成回复，请先停止或等待完成");
-			return;
-		}
-		this.plugin.sessionStore.deleteSession(this.plugin.sessionStore.activeId);
+		const id = this.plugin.sessionStore.activeId;
+		// 删除正在生成的会话：先中止它的运行
+		this.runs.get(id)?.controller.abort();
+		this.plugin.sessionStore.deleteSession(id);
 		this.renderTabs();
 		this.renderAllMessages();
+		this.refreshSendButton();
 	}
 
 	// ---------- 消息渲染 ----------
@@ -377,12 +437,66 @@ export class ChatView extends ItemView {
 				cls: "alldian-empty",
 				text: "开始新对话吧。@ 引用笔记或外部文件路径，/ 提示词模板与会话指令，$ 引用 skill。",
 			});
-			return;
+		} else {
+			for (const m of session.messages) {
+				renderMessage(this.app, this.messagesEl, m, this);
+			}
 		}
-		for (const m of session.messages) {
-			renderMessage(this.app, this.messagesEl, m, this);
-		}
+		// 切回的会话若仍在生成：重新挂上「正在生成」指示或流式气泡，继续实时渲染
+		const run = this.activeRun();
+		if (run) this.reattachRunUi(run);
 		this.scrollToBottom();
+	}
+
+	/** 会话切回时重建进行中的 UI：已有流式内容挂气泡，还没有内容挂思考指示器 */
+	private reattachRunUi(run: SessionRun): void {
+		this.messagesEl.querySelector(".alldian-empty")?.remove();
+		if (run.streamingText) {
+			const wrap = this.messagesEl.createDiv({ cls: "alldian-msg alldian-msg-assistant" });
+			run.bubbleWrap = wrap;
+			run.bubbleEl = wrap.createDiv({ cls: "alldian-msg-content markdown-rendered" });
+			run.renderGen++;
+			const gen = run.renderGen;
+			const text = run.streamingText;
+			const el = run.bubbleEl;
+			void MarkdownRenderer.render(this.app, text, el, "", this).then(() => {
+				if (run.renderGen !== gen || run.bubbleEl !== el) return;
+				this.scrollToBottom();
+			});
+		} else if (!run.thinking || !run.thinking.isConnected) {
+			run.thinking = this.createThinkingEl(run);
+		}
+	}
+
+	/** 创建「正在生成…（Ns）」指示器（每秒刷新耗时），返回元素 */
+	private createThinkingEl(run: SessionRun): HTMLElement {
+		const el = this.messagesEl.createDiv({ cls: "alldian-thinking" });
+		el.createSpan({ cls: "alldian-thinking-dots" });
+		const label = el.createSpan({ cls: "alldian-thinking-text" });
+		const render = () => {
+			label.textContent = `正在生成…（${Math.round((Date.now() - run.startedAt) / 1000)}s）`;
+		};
+		render();
+		if (run.thinkingTimer !== null) window.clearInterval(run.thinkingTimer);
+		run.thinkingTimer = window.setInterval(() => {
+			if (!el.isConnected) {
+				if (run.thinkingTimer !== null) window.clearInterval(run.thinkingTimer);
+				run.thinkingTimer = null;
+				return;
+			}
+			render();
+		}, 1000);
+		return el;
+	}
+
+	/** 移除运行的思考指示器（首个内容增量/工具卡片到达时） */
+	private clearThinking(run: SessionRun): void {
+		if (run.thinkingTimer !== null) {
+			window.clearInterval(run.thinkingTimer);
+			run.thinkingTimer = null;
+		}
+		run.thinking?.remove();
+		run.thinking = null;
 	}
 
 	private scrollToBottom(): void {
@@ -410,7 +524,7 @@ export class ChatView extends ItemView {
 		// 中文输入法组词期间不按发送处理
 		if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
 			e.preventDefault();
-			if (!this.abortController) void this.send();
+			void this.send();
 		}
 	}
 
@@ -614,6 +728,20 @@ export class ChatView extends ItemView {
 
 	private renderChips(): void {
 		this.chipsEl.empty();
+		// 选区 chip（鼠标选中即捕获；点 × 移除，发送后自动清除）
+		if (this.pendingSelection) {
+			const sel = this.pendingSelection;
+			const chip = this.chipsEl.createSpan({ cls: "alldian-chip alldian-chip-selection" });
+			const firstLine = sel.text.trim().split("\n")[0] ?? "";
+			chip.createSpan({ text: `选区：${firstLine.slice(0, 24)}${firstLine.length > 24 ? "…" : ""}` });
+			chip.title = `${sel.source ? `来自 ${sel.source}\n` : ""}${sel.text}`;
+			const x = chip.createSpan({ text: " ×", cls: "alldian-chip-x" });
+			x.title = "移除该选区引用";
+			x.onclick = () => {
+				this.pendingSelection = null;
+				this.renderChips();
+			};
+		}
 		// 会话指令 chip（可移除）
 		const instruction = this.plugin.sessionStore.getActive().instruction;
 		if (instruction) {
@@ -666,27 +794,32 @@ export class ChatView extends ItemView {
 		const end = this.inputEl.value.length;
 		this.inputEl.setSelectionRange(end, end);
 		this.inputEl.focus();
+		// 明确告知选区已带入，发送时会随消息一起进上下文
+		new Notice("选区已填入聊天输入框，接着输入问题后发送即可");
 	}
 
 	// ---------- 发送 / 停止 ----------
 
 	private onSendButton(): void {
-		if (this.abortController) {
-			this.abortController.abort();
+		const run = this.activeRun();
+		if (run) {
+			run.controller.abort();
 			return;
 		}
 		void this.send();
 	}
 
-	private setBusy(busy: boolean): void {
-		this.sendBtn.textContent = busy ? "停止" : "发送";
-		this.sendBtn.toggleClass("is-stop", busy);
-	}
-
 	private async send(): Promise<void> {
-		if (this.abortController) return;
+		const store = this.plugin.sessionStore;
+		const session = store.getActive();
+		// 会话级重入守卫：当前会话在生成时不再起第二个请求（其他会话不受影响，可并行）
+		if (this.runs.has(session.id)) {
+			new Notice("当前会话正在生成中，可点「停止」或切换/新建会话并行提问");
+			return;
+		}
 		let text = this.inputEl.value.trim();
-		if (!text && this.pendingFiles.length === 0 && this.pendingExternal.length === 0) return;
+		// 空消息不发送；但挂着附件/外部文件/选区 chip 时允许直接发（选中即问：只选中不问细节也行）
+		if (!text && this.pendingFiles.length === 0 && this.pendingExternal.length === 0 && !this.pendingSelection) return;
 
 		const provider = this.plugin.getActiveProvider();
 		if (!provider) {
@@ -704,13 +837,23 @@ export class ChatView extends ItemView {
 			return;
 		}
 
-		const store = this.plugin.sessionStore;
-		const session = store.getActive();
-
-		// 在第一个 await 之前就占位：重入守卫立即生效，避免连点「发送」起两个并发请求
-		this.abortController = new AbortController();
-		this.setBusy(true);
-		this.toolStatusEls.clear();
+		// 在第一个 await 之前就创建运行记录：重入守卫立即生效，避免连点「发送」起两个并发请求
+		const run: SessionRun = {
+			sessionId: session.id,
+			controller: new AbortController(),
+			startedAt: Date.now(),
+			thinking: null,
+			thinkingTimer: null,
+			bubbleWrap: null,
+			bubbleEl: null,
+			streamingText: "",
+			renderTimer: null,
+			renderGen: 0,
+			toolStatusEls: new Map(),
+		};
+		this.runs.set(session.id, run);
+		this.refreshSendButton();
+		this.renderTabs(); // 标签页显示「生成中」标记
 		this.providerSelect.disabled = true;
 		this.modelSelect.disabled = true;
 
@@ -745,6 +888,18 @@ export class ChatView extends ItemView {
 		}
 		const userMsg: ChatMessage = { role: "user", content: text, attachments, timestamp: Date.now() };
 
+		// 选中即问：有捕获到的选区 chip 就作为引用带上（热键预填过的内容已含同样文本，去重）；发完清除
+		if (this.pendingSelection) {
+			const sel = this.pendingSelection.text.trim();
+			const stripped = text.split("\n").map((l) => l.replace(/^> ?/, "")).join("\n");
+			if (sel && !stripped.includes(sel)) {
+				const quote = sel.split("\n").map((l) => `> ${l}`).join("\n");
+				userMsg.content = text ? `${quote}\n\n${text}` : quote;
+			}
+			this.pendingSelection = null;
+			this.renderChips();
+		}
+
 		// $skill 引用：消息前加一行说明；API 后端额外把 SKILL.md 正文注入附件（CLI 后端由 CLI 的 Skill 工具接管）
 		const skillNames = extractSkillRefs(text);
 		if (skillNames.length > 0) {
@@ -773,6 +928,8 @@ export class ChatView extends ItemView {
 		this.suggest.hide();
 		this.messagesEl.querySelector(".alldian-empty")?.remove();
 		renderMessage(this.app, this.messagesEl, userMsg, this);
+		// 立即给出「正在生成…（Ns）」反馈，直到首个内容增量/工具卡片到达
+		run.thinking = this.createThinkingEl(run);
 		this.scrollToBottom();
 
 		try {
@@ -785,35 +942,43 @@ export class ChatView extends ItemView {
 				provider,
 				session,
 				systemPrompt,
-				signal: this.abortController.signal,
-				requestApproval: (call) => this.requestApproval(call),
+				signal: run.controller.signal,
+				requestApproval: (call) => this.requestApproval(call, run),
 				vaultRoot: this.vaultRoot(),
 				callbacks: {
-					onRoundStart: () => this.startAssistantBubble(),
-					onTextDelta: (d) => this.appendDelta(d),
-					onToolStart: (c) => this.onToolStart(c),
-					onToolResult: (c, r, ok) => this.onToolResult(c, r, ok),
+					// 多轮工具循环：上一轮气泡还开着才定稿；本轮尚无内容时保持「正在生成」指示，不提前建空气泡
+					onRoundStart: () => {
+						if (run.bubbleEl) this.finalizeAssistantBubble(run);
+					},
+					onTextDelta: (d) => this.appendDelta(run, d),
+					onToolStart: (c) => this.onToolStart(run, c),
+					onToolResult: (c, r, ok) => this.onToolResult(run, c, r, ok),
 				},
 			});
 			if (stopReason === "max_rounds") {
 				const maxRounds = this.plugin.settings.maxAgentRounds > 0 ? this.plugin.settings.maxAgentRounds : MAX_AGENT_ROUNDS;
 				new Notice(`已达到最大工具轮次（${maxRounds} 轮），本轮对话停止`);
 			}
-			this.finalizeAssistantBubble();
+			this.finalizeAssistantBubble(run);
 		} catch (e) {
-			if (this.abortController.signal.aborted) {
-				// 用户点了停止：保留已生成内容
-				this.finalizeAssistantBubble(true);
-			} else {
-				this.finalizeAssistantBubble();
+			this.finalizeAssistantBubble(run, run.controller.signal.aborted);
+			if (!run.controller.signal.aborted) {
 				const msg = e instanceof ApiError ? e.message : `请求出错：${(e as Error)?.message ?? e}`;
-				this.messagesEl.createDiv({ cls: "alldian-error", text: msg });
+				// 只有当前会话才把错误渲染进消息流；后台会话只弹 Notice
+				if (this.plugin.sessionStore.activeId === run.sessionId) {
+					this.messagesEl.createDiv({ cls: "alldian-error", text: msg });
+				}
 				new Notice(msg);
 			}
 		} finally {
-			this.abortController = null;
-			this.setBusy(false);
-			this.refreshToolbar(); // 重新启用 provider/model 下拉
+			this.runs.delete(run.sessionId);
+			this.clearThinking(run);
+			if (run.renderTimer !== null) {
+				window.clearTimeout(run.renderTimer);
+				run.renderTimer = null;
+			}
+			this.refreshSendButton();
+			this.refreshToolbar(); // 没有其他运行在跑时会重新启用 provider/model 下拉
 			session.updatedAt = Date.now();
 			await store.save();
 			this.renderTabs();
@@ -821,97 +986,106 @@ export class ChatView extends ItemView {
 		}
 	}
 
-	// ---------- 流式气泡 ----------
+	// ---------- 流式气泡（按运行隔离；仅当前会话挂 DOM，后台会话只累积文本） ----------
 
-	private startAssistantBubble(): void {
+	/** 运行对应的会话是否为当前正在看的会话 */
+	private isRunVisible(run: SessionRun): boolean {
+		return this.plugin.sessionStore.activeId === run.sessionId;
+	}
+
+	private startAssistantBubble(run: SessionRun): void {
+		this.clearThinking(run);
 		// 上一轮的气泡若还开着，先定稿（保持文本与工具卡片的先后顺序）
-		if (this.streamingEl) this.finalizeAssistantBubble();
+		if (run.bubbleEl) this.finalizeAssistantBubble(run);
+		if (!this.isRunVisible(run)) return;
 		const wrap = this.messagesEl.createDiv({ cls: "alldian-msg alldian-msg-assistant" });
-		this.streamingWrap = wrap;
-		this.streamingEl = wrap.createDiv({ cls: "alldian-msg-content markdown-rendered" });
-		this.streamingText = "";
+		run.bubbleWrap = wrap;
+		run.bubbleEl = wrap.createDiv({ cls: "alldian-msg-content markdown-rendered" });
+		run.streamingText = "";
 		this.scrollToBottom();
 	}
 
-	private appendDelta(d: string): void {
-		if (!this.streamingEl) this.startAssistantBubble();
-		this.streamingText += d;
-		this.scheduleStreamRender();
-		this.scrollToBottom();
+	private appendDelta(run: SessionRun, d: string): void {
+		this.clearThinking(run);
+		if (!run.bubbleEl && this.isRunVisible(run)) this.startAssistantBubble(run);
+		run.streamingText += d;
+		if (this.isRunVisible(run)) {
+			this.scheduleStreamRender(run);
+			this.scrollToBottom();
+		}
 	}
 
 	/** 流式期间节流重渲染 Markdown，避免每个 chunk 都全量渲染 */
-	private scheduleStreamRender(): void {
-		if (this.renderTimer !== null) return;
-		this.renderTimer = window.setTimeout(() => {
-			this.renderTimer = null;
-			void this.renderStreamingMarkdown();
+	private scheduleStreamRender(run: SessionRun): void {
+		if (run.renderTimer !== null) return;
+		run.renderTimer = window.setTimeout(() => {
+			run.renderTimer = null;
+			void this.renderStreamingMarkdown(run);
 		}, STREAM_RENDER_INTERVAL);
 	}
 
-	private async renderStreamingMarkdown(): Promise<void> {
-		const el = this.streamingEl;
-		if (!el) return;
+	private async renderStreamingMarkdown(run: SessionRun): Promise<void> {
+		const el = run.bubbleEl;
+		if (!el || !this.isRunVisible(run)) return;
 		// 渲染到屏外元素再整体替换；落地前比对递增计数，过期的渲染结果直接丢弃
-		const gen = ++this.renderGen;
-		const text = this.streamingText;
+		const gen = ++run.renderGen;
+		const text = run.streamingText;
 		const off = document.createElement("div");
 		await MarkdownRenderer.render(this.app, text, off, "", this);
-		if (gen !== this.renderGen || this.streamingEl !== el) return;
+		if (gen !== run.renderGen || run.bubbleEl !== el || !this.isRunVisible(run)) return;
 		el.empty();
 		el.append(...Array.from(off.childNodes));
 	}
 
 	/** 定稿当前流式气泡：完整渲染一次 Markdown；空气泡直接移除 */
-	private finalizeAssistantBubble(interrupted = false): void {
-		if (this.renderTimer !== null) {
-			window.clearTimeout(this.renderTimer);
-			this.renderTimer = null;
+	private finalizeAssistantBubble(run: SessionRun, interrupted = false): void {
+		this.clearThinking(run);
+		if (run.renderTimer !== null) {
+			window.clearTimeout(run.renderTimer);
+			run.renderTimer = null;
 		}
 		// 让仍在进行的流式渲染失效（其目标气泡即将被定稿内容覆盖）
-		this.renderGen++;
-		const wrap = this.streamingWrap;
-		const el = this.streamingEl;
-		const text = this.streamingText;
-		this.streamingWrap = null;
-		this.streamingEl = null;
-		this.streamingText = "";
-		if (!wrap || !el) return;
+		run.renderGen++;
+		const wrap = run.bubbleWrap;
+		const el = run.bubbleEl;
+		const text = run.streamingText;
+		run.bubbleWrap = null;
+		run.bubbleEl = null;
+		run.streamingText = "";
+		if (!wrap || !el || !this.isRunVisible(run)) return;
 		if (!text.trim()) {
 			wrap.remove();
 			return;
 		}
 		el.empty();
 		void MarkdownRenderer.render(this.app, text, el, "", this).then(() => {
-			if (interrupted) el.createDiv({ cls: "alldian-msg-interrupted", text: "（已停止）" });
+			if (interrupted && el.isConnected) el.createDiv({ cls: "alldian-msg-interrupted", text: "（已停止）" });
 			this.scrollToBottom();
 		});
 	}
 
 	// ---------- 工具调用 ----------
 
-	private onToolStart(call: ToolCall): void {
+	private onToolStart(run: SessionRun, call: ToolCall): void {
+		this.clearThinking(run);
 		// 工具卡片出现在已生成文本之后：先定稿当前气泡
-		if (this.streamingEl) this.finalizeAssistantBubble();
+		if (run.bubbleEl) this.finalizeAssistantBubble(run);
+		if (!this.isRunVisible(run)) return; // 后台会话的工具结果由后端写入消息，切回时渲染
 		const statusEl = createToolCard(this.messagesEl, call);
-		this.toolStatusEls.set(call.id, statusEl);
+		run.toolStatusEls.set(call.id, statusEl);
 		this.scrollToBottom();
 	}
 
-	private onToolResult(call: ToolCall, result: string, approved: boolean): void {
-		const el = this.toolStatusEls.get(call.id);
+	private onToolResult(run: SessionRun, call: ToolCall, result: string, approved: boolean): void {
+		const el = run.toolStatusEls.get(call.id);
 		if (el) fillToolResult(el, result, approved);
-		this.scrollToBottom();
+		if (this.isRunVisible(run)) this.scrollToBottom();
 	}
 
 	// ---------- 恢复 CLI 历史会话 ----------
 
 	/** 扫描本机 Codex 在本 vault 的历史会话，选中后绑定到新会话（下条消息从该会话续聊） */
 	private openCliHistory(): void {
-		if (this.abortController) {
-			new Notice("正在生成回复，请先停止或等待完成");
-			return;
-		}
 		const provider = this.plugin.getActiveProvider();
 		if (!provider || (provider.type ?? "openai") === "openai") return;
 		const items = listCodexSessions(this.vaultRoot());
@@ -926,12 +1100,13 @@ export class ChatView extends ItemView {
 			void this.plugin.sessionStore.save();
 			this.renderTabs();
 			this.renderAllMessages();
+			this.refreshSendButton();
 			new Notice("已绑定历史会话，发送消息将从该会话继续");
 		}).open();
 	}
 
 	/** 写类工具审批弹窗；生成被停止时自动按「拒绝」关闭 */
-	private requestApproval(call: ToolCall): Promise<boolean> {
+	private requestApproval(call: ToolCall, run: SessionRun): Promise<boolean> {
 		const modal = new ConfirmModal(this.app, `AI 请求执行写操作：${call.name}`, (el) => {
 			let args: Record<string, unknown> = {};
 			try {
@@ -952,12 +1127,10 @@ export class ChatView extends ItemView {
 				el.createEl("pre", { text: call.arguments.slice(0, 1500) });
 			}
 		});
-		const ac = this.abortController;
-		if (!ac) return modal.openAndWait();
 		// 停止生成时弹窗自动按「拒绝」关闭（ConfirmModal 直接关闭即视为拒绝）
 		const onAbort = () => modal.close();
-		ac.signal.addEventListener("abort", onAbort, { once: true });
-		return modal.openAndWait().finally(() => ac.signal.removeEventListener("abort", onAbort));
+		run.controller.signal.addEventListener("abort", onAbort, { once: true });
+		return modal.openAndWait().finally(() => run.controller.signal.removeEventListener("abort", onAbort));
 	}
 }
 

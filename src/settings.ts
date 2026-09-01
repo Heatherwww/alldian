@@ -27,8 +27,10 @@ export interface AlldianSettings {
 	approvalMode: ApprovalMode;
 	/** 流式输出；关闭后所有请求强制走非流式路径 */
 	streamingEnabled: boolean;
-	/** 发送消息时自动把当前活动笔记全文作为上下文 */
+	/** 发送消息时自动把当前打开的笔记全文作为上下文 */
 	attachActiveNote: boolean;
+	/** 发送消息时自动携带编辑器当前选区（选中即问，无需热键） */
+	attachSelection: boolean;
 	/** 发送给模型的历史消息条数上限（system 消息不计入，超出从最早的开始裁剪） */
 	maxContextMessages: number;
 	/** 一次提问中 agent 工具循环的最大轮数 */
@@ -49,6 +51,7 @@ export const DEFAULT_SETTINGS: AlldianSettings = {
 	approvalMode: "ask",
 	streamingEnabled: true,
 	attachActiveNote: false,
+	attachSelection: true,
 	maxContextMessages: 50,
 	maxAgentRounds: 10,
 };
@@ -210,6 +213,16 @@ export class AlldianSettingTab extends PluginSettingTab {
 			.addToggle((t) =>
 				t.setValue(settings.attachActiveNote).onChange(async (v) => {
 					settings.attachActiveNote = v;
+					await this.plugin.persistData();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName("发送时携带编辑器选区")
+			.setDesc("开启后：在笔记里用鼠标选中内容，选区会自动作为「选区」chip 挂在聊天输入框上方（点聊天框选区消失也不影响），发送时带上，发完自动清除")
+			.addToggle((t) =>
+				t.setValue(settings.attachSelection).onChange(async (v) => {
+					settings.attachSelection = v;
 					await this.plugin.persistData();
 				})
 			);
