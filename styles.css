@@ -666,3 +666,40 @@
 	background: var(--interactive-accent);
 	color: var(--text-on-accent);
 }
+
+/* ---------- 消息文本可选中 + 复制按钮 ---------- */
+.alldian-messages,
+.alldian-messages * {
+	user-select: text;
+}
+
+.alldian-msg-assistant {
+	position: relative;
+}
+
+.alldian-msg-actions {
+	position: absolute;
+	top: 4px;
+	right: 8px;
+	display: none;
+	gap: 4px;
+}
+
+.alldian-msg-assistant:hover .alldian-msg-actions {
+	display: flex;
+}
+
+.alldian-msg-copy {
+	font-size: 11px;
+	padding: 1px 8px;
+	border-radius: 4px;
+	background: var(--background-primary);
+	border: 1px solid var(--background-modifier-border);
+	color: var(--text-muted);
+	cursor: pointer;
+}
+
+.alldian-msg-copy:hover {
+	color: var(--text-normal);
+	background: var(--background-modifier-hover);
+}

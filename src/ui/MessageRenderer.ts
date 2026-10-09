@@ -84,6 +84,18 @@ export function renderMessage(
 	// assistant：文本气泡 + 附带的工具调用卡片
 	if (msg.content.trim()) {
 		const wrap = container.createDiv({ cls: "alldian-msg alldian-msg-assistant" });
+		// hover 操作条：复制 Markdown 原文
+		const actions = wrap.createDiv({ cls: "alldian-msg-actions" });
+		const copyBtn = actions.createEl("button", { cls: "alldian-msg-copy", text: "复制", attr: { title: "复制这条回复（Markdown 原文）" } });
+		copyBtn.onclick = async () => {
+			try {
+				await navigator.clipboard.writeText(msg.content);
+				copyBtn.textContent = "已复制";
+			} catch {
+				copyBtn.textContent = "复制失败";
+			}
+			window.setTimeout(() => (copyBtn.textContent = "复制"), 1500);
+		};
 		const contentEl = wrap.createDiv({ cls: "alldian-msg-content markdown-rendered" });
 		void MarkdownRenderer.render(app, msg.content, contentEl, "", component);
 		if (msg.interrupted) {

@@ -109,6 +109,8 @@ export class ChatView extends ItemView {
 	private pendingExternal: string[] = [];
 	/** 捕获到的编辑器选区（鼠标选中即出现 chip；点击聊天框后选区消失也不受影响） */
 	private pendingSelection: { text: string; source: string } | null = null;
+	/** 被用户手动 × 掉的选区内容：在它变化之前不再重新捕获（否则点 × 后 400ms 又被轮询抓回来） */
+	private dismissedSelection: string | null = null;
 	/** 选区轮询定时器 */
 	private selectionTimer: number | null = null;
 	/** 各会话进行中的生成运行：sessionId → 运行状态（并行会话的核心） */
@@ -256,6 +258,8 @@ export class ChatView extends ItemView {
 			if (ed?.somethingSelected?.()) {
 				const text: string = ed.getSelection();
 				if (text && text.trim()) {
+					// 被用户 × 掉的同一段选区不再重新捕获；选了新内容则正常更新
+					if (text === this.dismissedSelection) return;
 					const source = (leaf.view as any)?.file?.basename ?? "";
 					if (this.pendingSelection?.text !== text) {
 						this.pendingSelection = { text, source };
@@ -775,6 +779,8 @@ export class ChatView extends ItemView {
 			const x = chip.createSpan({ text: " ×", cls: "alldian-chip-x" });
 			x.title = "移除该选区引用";
 			x.onclick = () => {
+				// 记下被 × 掉的内容：编辑器选区还在，不记下来的话轮询会立刻抓回来
+				this.dismissedSelection = this.pendingSelection?.text ?? null;
 				this.pendingSelection = null;
 				this.renderChips();
 			};
@@ -934,6 +940,7 @@ export class ChatView extends ItemView {
 				userMsg.content = text ? `${quote}\n\n${text}` : quote;
 			}
 			this.pendingSelection = null;
+			this.dismissedSelection = null; // 发送后重置，允许再次选中同一段
 			this.renderChips();
 		}
 
@@ -969,6 +976,8 @@ export class ChatView extends ItemView {
 		run.thinking = this.createThinkingEl(run);
 		this.scrollToBottom();
 
+		// 本轮出错时的提示（finally 里整刷消息后补回错误条）
+		let runError = "";
 		try {
 			// 会话指令拼到 system prompt 末尾（codex 后端并入提示词前缀）
 			const systemPrompt =
@@ -1001,10 +1010,7 @@ export class ChatView extends ItemView {
 			this.finalizeAssistantBubble(run, run.controller.signal.aborted);
 			if (!run.controller.signal.aborted) {
 				const msg = e instanceof ApiError ? e.message : `请求出错：${(e as Error)?.message ?? e}`;
-				// 只有当前会话才把错误渲染进消息流；后台会话只弹 Notice
-				if (this.plugin.sessionStore.activeId === run.sessionId) {
-					this.messagesEl.createDiv({ cls: "alldian-error", text: msg });
-				}
+				runError = msg;
 				new Notice(msg);
 			}
 		} finally {
@@ -1018,6 +1024,11 @@ export class ChatView extends ItemView {
 			this.refreshToolbar(); // 没有其他运行在跑时会重新启用 provider/model 下拉
 			session.updatedAt = Date.now();
 			await store.save();
+			// 结束后整刷一次（仅当前会话）：最终气泡从 session.messages 重建，带上复制按钮等操作
+			if (this.plugin.sessionStore.activeId === run.sessionId) {
+				this.renderAllMessages();
+				if (runError) this.messagesEl.createDiv({ cls: "alldian-error", text: runError });
+			}
 			this.renderTabs();
 			this.scrollToBottom();
 		}
